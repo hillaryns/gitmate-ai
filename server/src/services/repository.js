@@ -8,6 +8,11 @@ const serviceDirectory = path.dirname(fileURLToPath(import.meta.url))
 const repositoriesDirectory = path.resolve(
   process.env.REPOSITORIES_DIR || path.join(serviceDirectory, '../../repositories')
 )
+const githubAskpassPath = path.join(serviceDirectory, 'github-askpass.js')
+const gitEnvironmentKeys = [
+  'PATH', 'PATHEXT', 'SYSTEMROOT', 'WINDIR', 'COMSPEC',
+  'TEMP', 'TMP', 'HOME', 'USERPROFILE', 'HOMEDRIVE', 'HOMEPATH'
+]
 const ignoredDirectories = new Set([
   '.git', 'node_modules', 'dist', 'build', 'coverage', '.next', '.nuxt',
   'vendor', 'out', 'target', '.cache'
@@ -27,6 +32,32 @@ const maxIndexedFiles = 3000
 const maxIndexedBytes = 30 * 1024 * 1024
 const maxFileBytes = 200 * 1024
 const maxGithubRepositoryKilobytes = 500 * 1024
+
+function createGit(options, { environment = {}, allowEnvironment = [] } = {}) {
+  const git = simpleGit({ ...options, allowEnvironment })
+  const safeEnvironment = Object.fromEntries(
+    gitEnvironmentKeys
+      .filter(key => process.env[key] !== undefined)
+      .map(key => [key, process.env[key]])
+  )
+
+  git.env({ ...safeEnvironment, ...environment })
+  return git
+}
+
+function shellQuote(value) {
+  return `'${value.replace(/'/g, "'\\''")}'`
+}
+
+function getGithubAskpassCommand() {
+  const executable = process.platform === 'win32'
+    ? process.execPath.replace(/\\/g, '/')
+    : process.execPath
+  const helper = process.platform === 'win32'
+    ? githubAskpassPath.replace(/\\/g, '/')
+    : githubAskpassPath
+  return `${shellQuote(executable)} ${shellQuote(helper)}`
+}
 
 function isWithinDirectory(root, candidate) {
   const relative = path.relative(root, candidate)
@@ -190,7 +221,7 @@ function getFrameworks(files, packageJson) {
 }
 
 async function buildOverview(record) {
-  const git = simpleGit({ baseDir: record.path, timeout: { block: 10000 } })
+  const git = createGit({ baseDir: record.path, timeout: { block: 10000 } })
   const [{ files, truncated }, status, branches, commits] = await Promise.all([
     indexFiles(record.path),
     git.status(),
@@ -272,7 +303,7 @@ async function buildOverview(record) {
 
 async function registerRepository(repoPath, details) {
   const root = path.resolve(repoPath)
-  const git = simpleGit({ baseDir: root, timeout: { block: 10000 } })
+  const git = createGit({ baseDir: root, timeout: { block: 10000 } })
   if (!(await git.checkIsRepo())) {
     throw new Error('This directory is not a Git repository.')
   }
@@ -323,19 +354,25 @@ export async function cloneGithubRepository(value) {
   await fs.mkdir(repositoriesDirectory, { recursive: true })
   const id = randomUUID()
   const destination = path.join(repositoriesDirectory, id)
-  const git = simpleGit({ timeout: { block: 120000 } })
-
-  if (process.env.GITHUB_TOKEN) {
-    const authorization = Buffer.from(`x-access-token:${process.env.GITHUB_TOKEN}`).toString('base64')
-    git.env({
-      GIT_CONFIG_COUNT: '1',
-      GIT_CONFIG_KEY_0: 'http.extraHeader',
-      GIT_CONFIG_VALUE_0: `Authorization: Basic ${authorization}`
-    })
-  }
+  const token = process.env.GITHUB_TOKEN
+  const authenticated = Boolean(token)
+  const git = createGit(
+    { timeout: { block: 120000 } },
+    {
+      environment: authenticated ? {
+        GITHUB_TOKEN: token,
+        GIT_ASKPASS: getGithubAskpassCommand(),
+        GIT_TERMINAL_PROMPT: '0'
+      } : {},
+      allowEnvironment: authenticated ? ['GIT_ASKPASS', 'GIT_TERMINAL_PROMPT'] : []
+    }
+  )
+  const cloneUrl = authenticated
+    ? url.replace('https://github.com/', 'https://x-access-token@github.com/')
+    : url
 
   try {
-    await git.clone(url, destination, ['--depth=10', '--no-single-branch'])
+    await git.clone(cloneUrl, destination, ['--depth=10', '--no-single-branch'])
     const overview = await registerRepository(destination, { owner, name: repository, source: 'github' })
     return overview
   } catch (error) {
